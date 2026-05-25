@@ -287,7 +287,3 @@ The pattern to follow: language-agnostic summary, principle stated generally, **
 - One entry per lesson (rather than one append-log) so `vault_list`'s tag/keyword filtering does the retrieval work — that's why the tag layering matters.
 - The layer-1/layer-2 "always" rule is the concrete enforcement of the anti-tag-lock requirement: a tech tag can never be the sole handle on a lesson.
 - The durable + non-obvious filter is the noise governor; without it, "save on correction" can produce a vault full of trivial preferences.
-
-## License
-
-GPL-3.0-only.
