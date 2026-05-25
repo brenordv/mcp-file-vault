@@ -182,6 +182,112 @@ channel), and an MCP handshake smoke test asserting stdout carries only valid JS
 - `WAL`: Write-Ahead Logging (SQLite's journaling mode)
 - `YAML`: YAML Ain't Markup Language
 
+## Prompt suggestion
+To help you configure your AI Agent to use it, here's a prompt suggestion that you can place on your `CLAUDE.md` file
+or whatever general/global file your agent uses.
+
+````markdown
+# Cross-Project Lessons (vault)
+
+A persistent, cross-project knowledge base lives in the `vault` MCP server under the **pinned namespace `project: "lessons"`**. 
+Always pass `project: "lessons"` explicitly on every lesson read and write — never let it default to the working-directory namespace, or lessons get siloed per-project and defeat the purpose.
+
+## Before planning — ALWAYS read first
+
+Before producing any plan, strategy, design, or architectural decision, query the vault for relevant prior lessons:
+
+1. `vault_list` with `project: "lessons"` and either a `query` (keywords from the task) or concept `tags`. Pull the topic, not the tech — for a Python test task, search `tags: ["testing"]`, not `["pytest"]`.
+2. **Triage on summaries first.** `vault_list` returns names + summaries; scan those and only `vault_get` the handful that look directly applicable. Don't fetch everything that matched.
+3. Factor relevant lessons into the plan.
+
+Do the lookup silently. **Disclose any lesson that materially shaped your answer** — changed the approach, ruled out an option, or contradicted what you would otherwise have done. "Materially" is the test, not "when convenient."
+
+**If a lesson conflicts with what you were about to do:**
+
+- In the common case, follow the lesson and say so.
+- If you genuinely believe the lesson is outdated or wrong given current information, surface the conflict to the user and propose an update. Never silently ignore a lesson; never blindly follow one you have specific reason to doubt.
+
+## When to write — capture lessons automatically
+
+Save a lesson, without being asked, whenever:
+
+- The user **corrects** you (a wrong assumption, a rejected approach, a "no, do it this way").
+- You hit a **gotcha** that cost real time and would recur on other projects.
+- The user states a **durable preference** about how they want work done.
+- You discover a **non-obvious principle** worth reusing elsewhere.
+
+**Filter test — a lesson must pass both:**
+
+1. **Durable.** Would still apply six months from now on a different project.
+2. **Non-obvious.** A competent practitioner wouldn't already do this by default.
+
+If it fails either, skip the save. A correction like "use 4 spaces" is real but fails non-obviousness; a one-off project quirk is real but fails durability.
+
+Do NOT save: project-specific trivia already recorded in that repo's code, `CLAUDE.md`, or git history, or one-off facts that only matter to the current conversation.
+
+Before saving, `vault_list project: "lessons"` and check for an existing lesson on the same idea — update it (read its `current_version`, `vault_save` with that `base_version`) instead of creating a near-duplicate.
+
+## How to write — generalize, then tag for retrieval
+
+**State the lesson at the most general level that's still true.** Put the principle in the summary and body; relegate the tech-specific origin to a sub-note. A lesson learned via xUnit about test isolation is a *testing* lesson, not a C# lesson.
+
+If a lesson is genuinely tech-specific and generalizing it would require mental gymnastics that make little sense, **keep the content specific but still tag a concept**. An Azure Functions cold-start workaround stays Azure-specific in its body, but tags as `performance` + `azure` — never `azure` alone. The content can be specific; the tagging must always include a concept layer so the lesson is discoverable cross-stack.
+
+### Fields
+
+- **name**: `lesson-<kebab-slug>` (e.g. `lesson-test-isolation-shared-state`)
+- **summary**: one line, language-agnostic statement of the principle.
+- **format**: `markdown`
+- **content** template:
+
+## Lesson
+<the general principle, phrased so it transfers across languages/stacks>
+
+**Why:** <the reasoning, so future-you can judge when it applies>
+**How to apply:** <concrete actionable guidance>
+**Origin:** <what happened — the correction/gotcha — and on which stack>
+```
+
+### Tagging convention (layered — never tag-lock)
+
+Apply tags in three layers; **always include layers 1 and 2**, add layer 3 only as extra:
+
+1. **Kind** (always): one of `correction`, `gotcha`, `preference`, `principle`, `workflow`.
+2. **Concept** (always, language-agnostic): the transferable topic — `testing`, `error-handling`, `concurrency`, `api-design`, `security`, `performance`, `logging`, `git`, `naming`, `dependency-mgmt`, `data-modeling`, `ci`.
+3. **Tech** (optional, additive): `rust`, `csharp`, `python`, `xunit`, `azure`, etc. — only ever *in addition* to a concept tag, never as the sole handle.
+
+Rule of thumb: if the only tag that fits is a tech tag, you haven't identified the concept yet — the concept exists, find it.
+
+### Example of a well-formed lesson
+
+```
+name: lesson-test-isolation-shared-state
+summary: Tests that share mutable global state can't run in parallel and produce flaky failures under load.
+tags: [gotcha, testing, concurrency]
+content:
+## Lesson
+When test cases share mutable global state — singletons, static caches, env vars,
+fixed on-disk paths — they cannot reliably run in parallel; failures often surface
+as intermittent timeouts or order-dependent assertions.
+
+**Why:** Parallel runners assume per-test independence; shared mutable state breaks
+that assumption invisibly until concurrency goes up.
+**How to apply:** Default new tests to no shared mutable state; for unavoidable
+shared resources, gate with a per-test fixture or mark the suite serial.
+**Origin:** xUnit suite on project X — intermittent CI failures traced to a static
+cache mutated by multiple tests.
+```
+
+The pattern to follow: language-agnostic summary, principle stated generally, **Why/How/Origin** segregated, and tags including kind + concept. No tech tag appears here because the principle is fully general — add a tech tag only when the lesson genuinely needs an Azure/xUnit/Python qualifier.
+
+````
+
+**Notes:**
+- `project: "lessons"` is the linchpin. The vault resolves the namespace from the working directory when omitted, so without pinning, a lesson saved in this repo wouldn't surface in another. The instruction makes pinning explicit on every call.
+- One entry per lesson (rather than one append-log) so `vault_list`'s tag/keyword filtering does the retrieval work — that's why the tag layering matters.
+- The layer-1/layer-2 "always" rule is the concrete enforcement of the anti-tag-lock requirement: a tech tag can never be the sole handle on a lesson.
+- The durable + non-obvious filter is the noise governor; without it, "save on correction" can produce a vault full of trivial preferences.
+
 ## License
 
 GPL-3.0-only.
