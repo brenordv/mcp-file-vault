@@ -1,0 +1,568 @@
+//! The SQLite repository: the `Repository` trait and its `rusqlite` implementation.
+//!
+//! All SQL is parameterized. Every mutating method takes the cross-process write lock up front with
+//! `BEGIN IMMEDIATE` and runs the optimistic-concurrency check inside that same transaction, so the
+//! check-and-commit is race-free even across processes. The FTS index is kept in lockstep with
+//! `files` inside the same transactions.
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, ErrorCode, TransactionBehavior};
+
+use super::pool::SqlitePool;
+use super::{
+    Committed, FileRecord, FileSummary, ListFilter, NewFile, Op, State, VersionRow, VersionedWrite,
+};
+use crate::domain::{ContentHash, Format};
+use crate::error::VaultError;
+
+/// The persistence contract the domain service depends on. `Send + Sync` so it can be shared across
+/// the async runtime's worker threads behind an `Arc`.
+pub trait Repository: Send + Sync {
+    /// Create a brand-new file at version 1. A pre-existing `(project, name)` is a `Conflict`.
+    fn create_first(&self, f: NewFile) -> Result<Committed>;
+    /// Commit the next version of an existing file under optimistic concurrency.
+    fn commit_version(&self, w: VersionedWrite) -> Result<Committed>;
+    /// Fetch the current version's record (metadata + snapshot pointer).
+    fn get_current(&self, project: &str, name: &str) -> Result<FileRecord>;
+    /// Fetch a specific historical version's record.
+    fn get_version(&self, project: &str, name: &str, version: u32) -> Result<FileRecord>;
+    /// List active files matching `filter`.
+    fn list(&self, filter: ListFilter) -> Result<Vec<FileSummary>>;
+    /// Return the full version history, newest first.
+    fn history(&self, project: &str, name: &str) -> Result<Vec<VersionRow>>;
+    /// Flip a file's lifecycle state (archive/restore).
+    fn set_state(&self, project: &str, name: &str, state: State) -> Result<()>;
+    /// Permanently delete a file and return the snapshot paths the caller must unlink.
+    fn purge(&self, project: &str, name: &str) -> Result<Vec<String>>;
+}
+
+/// `rusqlite`-backed [`Repository`] over a WAL connection pool.
+pub struct SqliteRepository {
+    pool: SqlitePool,
+}
+
+impl SqliteRepository {
+    #[must_use]
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+impl Repository for SqliteRepository {
+    fn create_first(&self, f: NewFile) -> Result<Committed> {
+        let mut conn = self.pool.get().context("checking out a connection")?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting create transaction")?;
+
+        let tags_joined = f.tags.join(" ");
+        let insert = tx.execute(
+            "INSERT INTO files(project, name, current_version, format, summary, state, created_at, updated_at)
+             VALUES(?1, ?2, 1, ?3, ?4, 'active', ?5, ?5)",
+            params![f.project, f.name, f.format.as_str(), f.summary, f.created_at],
+        );
+
+        match insert {
+            Ok(_) => {}
+            Err(e) if is_unique_violation(&e) => {
+                // Someone created this `(project, name)` first; surface the current version so the
+                // caller can switch to an OCC update.
+                let current = current_version(&tx, &f.project, &f.name)?.unwrap_or(0);
+                return Err(VaultError::Conflict {
+                    current_version: current,
+                    hint: None,
+                }
+                .into());
+            }
+            Err(e) => return Err(e).context("inserting file row"),
+        }
+
+        let file_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO versions(file_id, version, content_hash, rel_path, byte_size, summary, op, created_at)
+             VALUES(?1, 1, ?2, ?3, ?4, ?5, 'save', ?6)",
+            params![
+                file_id,
+                f.content_hash.as_hex(),
+                f.rel_path,
+                f.byte_size as i64,
+                f.summary,
+                f.created_at
+            ],
+        )
+        .context("inserting first version row")?;
+
+        insert_tags(&tx, file_id, &f.tags)?;
+        sync_fts(&tx, file_id, &f.name, &f.summary, &tags_joined)?;
+
+        tx.commit().context("committing create")?;
+        Ok(Committed {
+            version: 1,
+            content_hash: f.content_hash,
+        })
+    }
+
+    fn commit_version(&self, w: VersionedWrite) -> Result<Committed> {
+        let mut conn = self.pool.get().context("checking out a connection")?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting commit transaction")?;
+
+        let row = tx
+            .query_row(
+                "SELECT id, current_version, state, summary FROM files WHERE project = ?1 AND name = ?2",
+                params![w.project, w.name],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional_context("looking up file for commit")?;
+
+        let (file_id, current_version, state, existing_summary) = match row {
+            Some(v) => v,
+            None => return Err(not_found(&w.project, &w.name)),
+        };
+
+        if State::from_db(&state) == State::Archived {
+            return Err(VaultError::Archived {
+                project: w.project,
+                name: w.name,
+            }
+            .into());
+        }
+
+        // The optimistic-concurrency gate, inside the write lock.
+        if current_version as u32 != w.base_version {
+            return Err(VaultError::Conflict {
+                current_version: current_version as u32,
+                hint: None,
+            }
+            .into());
+        }
+
+        let effective_summary = w.summary.clone().unwrap_or(existing_summary);
+
+        tx.execute(
+            "INSERT INTO versions(file_id, version, content_hash, rel_path, byte_size, summary, op, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                file_id,
+                w.new_version as i64,
+                w.content_hash.as_hex(),
+                w.rel_path,
+                w.byte_size as i64,
+                effective_summary,
+                w.op.as_str(),
+                w.updated_at
+            ],
+        )
+        .context("inserting version row")?;
+
+        tx.execute(
+            "UPDATE files SET current_version = ?1, format = ?2, summary = ?3, updated_at = ?4 WHERE id = ?5",
+            params![
+                w.new_version as i64,
+                w.format.as_str(),
+                effective_summary,
+                w.updated_at,
+                file_id
+            ],
+        )
+        .context("bumping current_version")?;
+
+        // Replace tags only when the caller supplied a new set; otherwise keep the existing ones.
+        let effective_tags = match &w.tags {
+            Some(tags) => {
+                tx.execute("DELETE FROM tags WHERE file_id = ?1", params![file_id])
+                    .context("clearing old tags")?;
+                insert_tags(&tx, file_id, tags)?;
+                tags.clone()
+            }
+            None => load_tags(&tx, file_id)?,
+        };
+
+        sync_fts(
+            &tx,
+            file_id,
+            &w.name,
+            &effective_summary,
+            &effective_tags.join(" "),
+        )?;
+
+        tx.commit().context("committing version")?;
+        Ok(Committed {
+            version: w.new_version,
+            content_hash: w.content_hash,
+        })
+    }
+
+    fn get_current(&self, project: &str, name: &str) -> Result<FileRecord> {
+        let conn = self.pool.get().context("checking out a connection")?;
+        let (file_id, record) = fetch_record(&conn, project, name, None)?;
+        let _ = file_id;
+        Ok(record)
+    }
+
+    fn get_version(&self, project: &str, name: &str, version: u32) -> Result<FileRecord> {
+        let conn = self.pool.get().context("checking out a connection")?;
+        let (_, record) = fetch_record(&conn, project, name, Some(version))?;
+        Ok(record)
+    }
+
+    fn list(&self, filter: ListFilter) -> Result<Vec<FileSummary>> {
+        let conn = self.pool.get().context("checking out a connection")?;
+
+        // Optional FTS pre-filter producing a set of matching file ids.
+        let fts_ids: Option<Vec<i64>> = match filter.query.as_deref().and_then(fts_query) {
+            Some(query) => {
+                let mut stmt = conn
+                    .prepare("SELECT rowid FROM files_fts WHERE files_fts MATCH ?1")
+                    .context("preparing FTS query")?;
+                let ids = stmt
+                    .query_map(params![query], |r| r.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .context("collecting FTS matches")?;
+                Some(ids)
+            }
+            None => None,
+        };
+
+        if matches!(&fts_ids, Some(ids) if ids.is_empty()) {
+            return Ok(Vec::new());
+        }
+
+        let mut sql = String::from(
+            "SELECT id, project, name, current_version, summary, updated_at FROM files WHERE state = 'active'",
+        );
+        let mut bind: Vec<Value> = Vec::new();
+        if let Some(project) = &filter.project {
+            sql.push_str(" AND project = ?");
+            bind.push(Value::Text(project.clone()));
+        }
+        if let Some(ids) = &fts_ids {
+            let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            sql.push_str(&format!(" AND id IN ({placeholders})"));
+            bind.extend(ids.iter().map(|&id| Value::Integer(id)));
+        }
+        sql.push_str(" ORDER BY updated_at DESC, name ASC");
+
+        let mut stmt = conn.prepare(&sql).context("preparing list query")?;
+        let raw_rows = stmt
+            .query_map(params_from_iter(bind), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    FileSummary {
+                        project: r.get::<_, String>(1)?,
+                        name: r.get::<_, String>(2)?,
+                        current_version: r.get::<_, i64>(3)? as u32,
+                        summary: r.get::<_, String>(4)?,
+                        updated_at: r.get::<_, i64>(5)?,
+                        tags: Vec::new(),
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("collecting list rows")?;
+
+        // Bulk-load tags for the matched files, then attach and apply the tag filter in Rust.
+        let ids: Vec<i64> = raw_rows.iter().map(|(id, _)| *id).collect();
+        let tag_map = load_tags_bulk(&conn, &ids)?;
+
+        let required = &filter.tags;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (id, mut summary) in raw_rows {
+            let tags = tag_map.get(&id).cloned().unwrap_or_default();
+            if !required.is_empty() && !required.iter().all(|t| tags.contains(t)) {
+                continue;
+            }
+            summary.tags = tags;
+            out.push(summary);
+        }
+        Ok(out)
+    }
+
+    fn history(&self, project: &str, name: &str) -> Result<Vec<VersionRow>> {
+        let conn = self.pool.get().context("checking out a connection")?;
+        let file_id = require_id(&conn, project, name)?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT version, op, summary, byte_size, content_hash, created_at
+                 FROM versions WHERE file_id = ?1 ORDER BY version DESC",
+            )
+            .context("preparing history query")?;
+        let rows = stmt
+            .query_map(params![file_id], |r| {
+                Ok(VersionRow {
+                    version: r.get::<_, i64>(0)? as u32,
+                    op: Op::from_db(&r.get::<_, String>(1)?),
+                    summary: r.get::<_, String>(2)?,
+                    byte_size: r.get::<_, i64>(3)? as usize,
+                    content_hash: ContentHash::from_hex(r.get::<_, String>(4)?),
+                    created_at: r.get::<_, i64>(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("collecting history rows")?;
+        Ok(rows)
+    }
+
+    fn set_state(&self, project: &str, name: &str, state: State) -> Result<()> {
+        let now = crate::service::now_unix();
+        let conn = self.pool.get().context("checking out a connection")?;
+        let changed = conn
+            .execute(
+                "UPDATE files SET state = ?1, updated_at = ?2 WHERE project = ?3 AND name = ?4",
+                params![state.as_str(), now, project, name],
+            )
+            .context("updating file state")?;
+        if changed == 0 {
+            return Err(not_found(project, name));
+        }
+        Ok(())
+    }
+
+    fn purge(&self, project: &str, name: &str) -> Result<Vec<String>> {
+        let mut conn = self.pool.get().context("checking out a connection")?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting purge transaction")?;
+
+        let file_id = require_id(&tx, project, name)?;
+
+        let mut stmt = tx
+            .prepare("SELECT rel_path FROM versions WHERE file_id = ?1")
+            .context("preparing rel_path query")?;
+        let rel_paths = stmt
+            .query_map(params![file_id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("collecting rel_paths")?;
+        drop(stmt);
+
+        // `ON DELETE CASCADE` removes versions and tags; the FTS index is not covered by the foreign
+        // key, so it is deleted explicitly.
+        tx.execute("DELETE FROM files WHERE id = ?1", params![file_id])
+            .context("deleting file row")?;
+        tx.execute("DELETE FROM files_fts WHERE rowid = ?1", params![file_id])
+            .context("deleting FTS row")?;
+
+        tx.commit().context("committing purge")?;
+        Ok(rel_paths)
+    }
+}
+
+// ---- helpers ---------------------------------------------------------------
+
+/// Fetch a [`FileRecord`] for the current version (`version = None`) or a specific one.
+fn fetch_record(
+    conn: &Connection,
+    project: &str,
+    name: &str,
+    version: Option<u32>,
+) -> Result<(i64, FileRecord)> {
+    let file = conn
+        .query_row(
+            "SELECT id, format, state, current_version FROM files WHERE project = ?1 AND name = ?2",
+            params![project, name],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)? as u32,
+                ))
+            },
+        )
+        .optional_context("looking up file")?;
+
+    let (file_id, format, state, current_version) = match file {
+        Some(v) => v,
+        None => return Err(not_found(project, name)),
+    };
+
+    let target = version.unwrap_or(current_version);
+    let ver = conn
+        .query_row(
+            "SELECT content_hash, rel_path, byte_size, summary FROM versions WHERE file_id = ?1 AND version = ?2",
+            params![file_id, target as i64],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? as usize,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional_context("looking up version")?;
+
+    let (content_hash, rel_path, byte_size, summary) = match ver {
+        Some(v) => v,
+        None => return Err(not_found(project, &format!("{name} (version {target})"))),
+    };
+
+    let tags = load_tags(conn, file_id)?;
+    let record = FileRecord {
+        project: project.to_string(),
+        name: name.to_string(),
+        format: parse_format(&format)?,
+        summary,
+        tags,
+        version: target,
+        content_hash: ContentHash::from_hex(content_hash),
+        rel_path,
+        byte_size,
+        state: State::from_db(&state),
+        current_version,
+    };
+    Ok((file_id, record))
+}
+
+/// Look up a file's id by `(project, name)`.
+fn current_id(conn: &Connection, project: &str, name: &str) -> Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM files WHERE project = ?1 AND name = ?2",
+        params![project, name],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional_context("looking up file id")
+}
+
+/// Look up a file's id, failing with [`VaultError::NotFound`] when no `(project, name)` row exists.
+fn require_id(conn: &Connection, project: &str, name: &str) -> Result<i64> {
+    current_id(conn, project, name)?.ok_or_else(|| not_found(project, name))
+}
+
+/// Build a [`VaultError::NotFound`] for `(project, name)`.
+fn not_found(project: &str, name: &str) -> anyhow::Error {
+    VaultError::NotFound {
+        project: project.to_string(),
+        name: name.to_string(),
+    }
+    .into()
+}
+
+/// Look up a file's current version by `(project, name)`.
+fn current_version(conn: &Connection, project: &str, name: &str) -> Result<Option<u32>> {
+    conn.query_row(
+        "SELECT current_version FROM files WHERE project = ?1 AND name = ?2",
+        params![project, name],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional_context("looking up current_version")
+    .map(|opt| opt.map(|v| v as u32))
+}
+
+fn insert_tags(conn: &Connection, file_id: i64, tags: &[String]) -> Result<()> {
+    let mut stmt = conn
+        .prepare("INSERT OR IGNORE INTO tags(file_id, tag) VALUES(?1, ?2)")
+        .context("preparing tag insert")?;
+    for tag in tags {
+        stmt.execute(params![file_id, tag])
+            .context("inserting tag")?;
+    }
+    Ok(())
+}
+
+fn load_tags(conn: &Connection, file_id: i64) -> Result<Vec<String>> {
+    let mut stmt = conn
+        .prepare("SELECT tag FROM tags WHERE file_id = ?1 ORDER BY tag")
+        .context("preparing tag load")?;
+    let tags = stmt
+        .query_map(params![file_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("collecting tags")?;
+    Ok(tags)
+}
+
+fn load_tags_bulk(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, Vec<String>>> {
+    let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(map);
+    }
+    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql =
+        format!("SELECT file_id, tag FROM tags WHERE file_id IN ({placeholders}) ORDER BY tag");
+    let mut stmt = conn.prepare(&sql).context("preparing bulk tag load")?;
+    let bind: Vec<Value> = ids.iter().map(|&id| Value::Integer(id)).collect();
+    let rows = stmt
+        .query_map(params_from_iter(bind), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("collecting bulk tags")?;
+    for (id, tag) in rows {
+        map.entry(id).or_default().push(tag);
+    }
+    Ok(map)
+}
+
+/// Replace the FTS row for `file_id` (delete-then-insert keeps a standard FTS5 table consistent).
+fn sync_fts(
+    conn: &Connection,
+    file_id: i64,
+    name: &str,
+    summary: &str,
+    tags_joined: &str,
+) -> Result<()> {
+    conn.execute("DELETE FROM files_fts WHERE rowid = ?1", params![file_id])
+        .context("clearing FTS row")?;
+    conn.execute(
+        "INSERT INTO files_fts(rowid, name, summary, tags) VALUES(?1, ?2, ?3, ?4)",
+        params![file_id, name, summary, tags_joined],
+    )
+    .context("inserting FTS row")?;
+    Ok(())
+}
+
+fn parse_format(s: &str) -> Result<Format> {
+    s.parse::<Format>()
+        .with_context(|| format!("decoding stored format '{s}'"))
+}
+
+/// Build a safe FTS5 `MATCH` expression from free user text: each whitespace-separated token becomes
+/// a quoted term (AND-combined), so user punctuation cannot create invalid query syntax. Returns
+/// `None` when the input has no usable tokens.
+fn fts_query(raw: &str) -> Option<String> {
+    let terms: Vec<String> = raw
+        .split_whitespace()
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect();
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
+}
+
+/// Is this rusqlite error a UNIQUE/PK constraint violation?
+fn is_unique_violation(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _) if e.code == ErrorCode::ConstraintViolation
+    )
+}
+
+/// Small extension so `query_row` callers can turn "no rows" into `Ok(None)` with context, mirroring
+/// `OptionalExtension` but threading an `anyhow` context message.
+trait OptionalContext<T> {
+    fn optional_context(self, msg: &'static str) -> Result<Option<T>>;
+}
+
+impl<T> OptionalContext<T> for rusqlite::Result<T> {
+    fn optional_context(self, msg: &'static str) -> Result<Option<T>> {
+        match self {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e).context(msg),
+        }
+    }
+}

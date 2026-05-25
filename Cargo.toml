@@ -1,0 +1,34 @@
+[package]
+name = "vault-mcp"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+authors = ["Breno RdV"]
+description = "A Model Context Protocol server that acts as a personal, cross-conversation file vault with versioning, conflict detection, and structure-aware editing."
+repository = "https://github.com/brenordv/vault-mcp"
+
+[dependencies]
+rmcp = { version = "1.7.0", features = ["server", "transport-io", "macros"] }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "io-std", "signal", "sync"] }
+rusqlite = { version = "0.39.0", features = ["bundled", "functions"] }
+r2d2 = "0.8.10"
+r2d2_sqlite = "0.34.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.150", features = ["preserve_order"] }
+yaml-rust2 = "0.11.0"
+pulldown-cmark = "0.13.4"
+blake3 = "1.8.5"
+anyhow = "1.0.102"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+directories = "6.0.0"
+time = { version = "0.3.47", features = ["formatting"] }
+schemars = "1.2.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[profile.release]
+strip = true
+lto = true
