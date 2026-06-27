@@ -55,6 +55,12 @@ pub enum VaultError {
     KeyPathNotFound { key_path: String },
     /// A destructive operation (`purge`) was attempted without `confirm: true`.
     ConfirmationRequired,
+    /// A `parent` link named a file that does not exist in the project.
+    ParentNotFound { project: String, parent: String },
+    /// A `parent` link would be invalid: self-referential, cross-project, or cycle-forming.
+    InvalidParent { reason: String },
+    /// A metadata-only update (`set_meta`) was called with no field to change.
+    NothingToUpdate,
 }
 
 impl VaultError {
@@ -74,6 +80,9 @@ impl VaultError {
             Self::AmbiguousHeading { .. } => "ambiguous_heading",
             Self::KeyPathNotFound { .. } => "key_path_not_found",
             Self::ConfirmationRequired => "confirmation_required",
+            Self::ParentNotFound { .. } => "parent_not_found",
+            Self::InvalidParent { .. } => "invalid_parent",
+            Self::NothingToUpdate => "nothing_to_update",
         }
     }
 }
@@ -124,6 +133,14 @@ impl fmt::Display for VaultError {
                     "this operation is permanent and requires `confirm: true`"
                 )
             }
+            Self::ParentNotFound { project, parent } => {
+                write!(f, "no parent file named '{parent}' in project '{project}'")
+            }
+            Self::InvalidParent { reason } => write!(f, "invalid parent link: {reason}"),
+            Self::NothingToUpdate => write!(
+                f,
+                "set_meta requires at least one of `summary`, `tags`, or a parent change"
+            ),
         }
     }
 }

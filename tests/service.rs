@@ -8,7 +8,8 @@ use serde_json::json;
 use vault_mcp::domain::Format;
 use vault_mcp::error::VaultError;
 use vault_mcp::service::{
-    AppendReq, EditKeyReq, EditSectionReq, GetReq, HistoryReq, ListReq, NameRef, PurgeReq, SaveReq,
+    AppendReq, EditKeyReq, EditSectionReq, GetReq, HistoryReq, ListReq, NameRef, ParentUpdate,
+    PurgeReq, SaveReq,
 };
 
 /// Build a `SaveReq` for the common case.
@@ -21,6 +22,7 @@ fn save_req(name: &str, content: &str, base: Option<u32>, fmt: Format) -> SaveRe
         base_version: base,
         tags: Some(vec!["draft".to_string()]),
         format: fmt,
+        parent: ParentUpdate::Leave,
     }
 }
 

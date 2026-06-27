@@ -4,7 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::service::{HistoryItem, ListItem};
+use crate::service::{ChildItem, HistoryItem, ListItem};
 
 // ---- inputs ----------------------------------------------------------------
 
@@ -29,6 +29,38 @@ pub struct SaveArgs {
     /// Content format: one of `text`, `markdown`, `json`, `yaml`. Defaults to `text`.
     #[serde(default)]
     pub format: Option<String>,
+    /// Optional parent file name (same project) to link this note under. To change only the parent
+    /// of an existing note (or to detach one), use `vault_set_meta` instead.
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+
+/// Input for `vault_set_meta` — a metadata-only update that does **not** resend or change content.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetMetaArgs {
+    /// The file whose metadata to update.
+    pub name: String,
+    /// The project namespace. If omitted, it is resolved from the environment / working directory.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// New one-line summary. Omit to leave the summary unchanged.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// New complete tag set (replaces the existing tags). Omit to leave tags unchanged.
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// Parent file name (same project) to link this note under. Omit to leave the parent unchanged;
+    /// to detach the note instead, set `clear_parent: true`.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Set to `true` to detach the note from its parent (make it top-level). Takes precedence over
+    /// `parent`.
+    #[serde(default)]
+    pub clear_parent: bool,
+    /// Optional staleness guard: if given and it does not match the current version, the update is
+    /// rejected as a conflict. A metadata update never bumps the version.
+    #[serde(default)]
+    pub base_version: Option<u32>,
 }
 
 /// Input for `vault_get`.
@@ -142,6 +174,25 @@ pub struct GetOut {
     /// The file's current version — pass this back as `base_version` on your next write.
     pub current_version: u32,
     pub archived: bool,
+    /// The parent note's name, if this note is linked under one; `null` for top-level notes.
+    pub parent: Option<String>,
+    /// The note's active children (related notes linked under it), as lightweight metadata rows.
+    pub children: Vec<ChildOut>,
+}
+
+/// One related child note in a `vault_get` result.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChildOut {
+    pub name: String,
+    pub summary: String,
+}
+
+/// Result of `vault_set_meta`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SetMetaOut {
+    pub ok: bool,
+    /// The file's current version (a metadata update does not change it).
+    pub current_version: u32,
 }
 
 /// One row in a `vault_list` result.
@@ -153,6 +204,8 @@ pub struct ListItemOut {
     pub tags: Vec<String>,
     pub current_version: u32,
     pub updated_at: i64,
+    /// The parent note's name, if this note is linked under one; `null` for top-level notes.
+    pub parent: Option<String>,
 }
 
 /// Result of `vault_list`.
@@ -194,6 +247,16 @@ impl From<ListItem> for ListItemOut {
             tags: item.tags,
             current_version: item.current_version,
             updated_at: item.updated_at,
+            parent: item.parent,
+        }
+    }
+}
+
+impl From<ChildItem> for ChildOut {
+    fn from(item: ChildItem) -> Self {
+        Self {
+            name: item.name,
+            summary: item.summary,
         }
     }
 }

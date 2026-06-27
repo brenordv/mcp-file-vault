@@ -11,7 +11,10 @@ use super::pool::SqlitePool;
 
 /// The ordered list of `(version, sql)` migrations. Append new entries; never edit or reorder
 /// existing ones.
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("schema/0001_init.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("schema/0001_init.sql")),
+    (2, include_str!("schema/0002_hierarchy.sql")),
+];
 
 /// Apply every pending migration to the database behind `pool`.
 ///

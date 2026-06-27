@@ -16,7 +16,7 @@ use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
 use super::{EditKeyReq, EditSectionReq, SaveResp, VaultService, WriteSpec};
 use crate::domain::Format;
 use crate::error::VaultError;
-use crate::storage::Op;
+use crate::storage::{Op, ParentUpdate};
 
 impl VaultService {
     /// Replace the body of a markdown section identified by its heading text.
@@ -44,6 +44,7 @@ impl VaultService {
             tags: None,
             base_version: Some(req.base_version),
             op: Op::EditSection,
+            parent: ParentUpdate::Leave,
         })
     }
 
@@ -73,6 +74,7 @@ impl VaultService {
             tags: None,
             base_version: Some(req.base_version),
             op: Op::EditKey,
+            parent: ParentUpdate::Leave,
         })
     }
 }

@@ -48,13 +48,19 @@ fn map_vault_error(err: &VaultError) -> ErrorData {
             ErrorCode::INVALID_PARAMS,
             json!({ "code": code, "tried": tried }),
         ),
+        VaultError::ParentNotFound { project, parent } => (
+            ErrorCode::INVALID_PARAMS,
+            json!({ "code": code, "project": project, "parent": parent }),
+        ),
         VaultError::InvalidName(_)
         | VaultError::InvalidFormat(_)
         | VaultError::TooLarge { .. }
         | VaultError::HeadingNotFound { .. }
         | VaultError::AmbiguousHeading { .. }
         | VaultError::KeyPathNotFound { .. }
-        | VaultError::ConfirmationRequired => (ErrorCode::INVALID_PARAMS, json!({ "code": code })),
+        | VaultError::ConfirmationRequired
+        | VaultError::InvalidParent { .. }
+        | VaultError::NothingToUpdate => (ErrorCode::INVALID_PARAMS, json!({ "code": code })),
     };
 
     ErrorData::new(error_code, message, Some(data))

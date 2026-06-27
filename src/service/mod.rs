@@ -6,6 +6,7 @@
 mod append;
 mod edit;
 mod lifecycle;
+mod meta;
 mod project;
 mod query;
 mod save;
@@ -73,6 +74,7 @@ impl VaultService {
             tags,
             base_version,
             op,
+            parent,
         } = spec;
 
         if content.len() > self.cfg.max_content_bytes {
@@ -112,6 +114,14 @@ impl VaultService {
                 content_hash: hash,
                 rel_path,
                 byte_size: content.len(),
+                // A `Clear` has nothing to clear on a brand-new file, so only `Set` carries a name.
+                // If the named parent does not exist, `create_first` rejects the write *after* the
+                // snapshot above was already written; that leaves only a harmless orphan snapshot
+                // (reclaimable), never a dangling DB row — the same trade-off as the crash window.
+                parent: match parent {
+                    ParentUpdate::Set(name) => Some(name),
+                    ParentUpdate::Leave | ParentUpdate::Clear => None,
+                },
                 created_at: now,
             }),
             Some(base) => self.repo.commit_version(VersionedWrite {
@@ -126,6 +136,7 @@ impl VaultService {
                 rel_path,
                 byte_size: content.len(),
                 op,
+                parent,
                 updated_at: now,
             }),
         };
@@ -225,6 +236,10 @@ struct WriteSpec<'a> {
 
     /// The kind of write being recorded (save/append/edit/restore).
     op: Op,
+
+    /// Parent-link change to apply alongside the write. `save` may set a link; `append`/`edit` pass
+    /// [`ParentUpdate::Leave`].
+    parent: ParentUpdate,
 }
 
 // ---- request / response DTOs (domain-level, MCP-agnostic) ------------------
@@ -263,6 +278,10 @@ pub struct SaveReq {
 
     /// Content format (drives parsing/validation and the snapshot extension).
     pub format: Format,
+
+    /// Optional parent link to apply: `Leave` keeps any existing parent, `Set` links under the named
+    /// parent, `Clear` detaches. The MCP `vault_save` surface only ever produces `Leave`/`Set`.
+    pub parent: ParentUpdate,
 }
 
 /// `vault_get` request.
@@ -305,6 +324,13 @@ pub struct GetResp {
 
     /// `true` if the file is archived.
     pub archived: bool,
+
+    /// The parent file's name, if this file is linked under one; `None` for top-level files.
+    pub parent: Option<String>,
+
+    /// The file's active children (notes linked directly under it), as lightweight metadata rows so
+    /// an agent can discover related notes without listing the whole vault.
+    pub children: Vec<ChildItem>,
 }
 
 /// `vault_list` request.
@@ -407,8 +433,34 @@ pub struct EditKeyReq {
     pub base_version: u32,
 }
 
-// Re-export storage rows used directly in responses, so adapter/tests need only this module.
-pub use crate::storage::{FileSummary as ListItem, VersionRow as HistoryItem};
+// Re-export storage rows/types used directly in requests and responses, so adapter/tests need only
+// this module.
+pub use crate::storage::{
+    ChildRow as ChildItem, FileSummary as ListItem, ParentUpdate, VersionRow as HistoryItem,
+};
+
+/// `vault_set_meta` request: a metadata-only change (summary/tags/parent) that does **not** create a
+/// new content version. See ADR-0009.
+#[derive(Debug, Clone)]
+pub struct SetMetaReq {
+    /// Project namespace the file lives in.
+    pub project: ProjectName,
+
+    /// File name within the project.
+    pub name: FileName,
+
+    /// `Some` replaces the file summary; `None` leaves it unchanged.
+    pub summary: Option<String>,
+
+    /// `Some` replaces the tag set; `None` leaves the existing tags untouched.
+    pub tags: Option<Vec<String>>,
+
+    /// Tri-state change to the parent link (leave/clear/set).
+    pub parent: ParentUpdate,
+
+    /// Optional optimistic-concurrency guard; the version is never bumped by a metadata update.
+    pub base_version: Option<u32>,
+}
 
 /// A loaded record plus its decoded text, used internally by append/edit before a re-commit.
 struct LoadedText {

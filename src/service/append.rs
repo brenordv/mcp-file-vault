@@ -4,7 +4,7 @@
 use anyhow::Result;
 
 use super::{AppendReq, SaveResp, VaultService, WriteSpec};
-use crate::storage::Op;
+use crate::storage::{Op, ParentUpdate};
 
 impl VaultService {
     /// Append `content` to the current version, producing the next version.
@@ -28,6 +28,7 @@ impl VaultService {
             tags: None,
             base_version: Some(req.base_version),
             op: Op::Append,
+            parent: ParentUpdate::Leave,
         })
     }
 }
