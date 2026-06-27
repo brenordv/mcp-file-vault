@@ -34,18 +34,18 @@ set `VAULT_MCP_PURGE_DELETE_FILES=true` to delete them.
 
 ## Tools
 
-| Tool                              | Purpose                                                                                |
-|-----------------------------------|----------------------------------------------------------------------------------------|
+| Tool                              | Purpose                                                                                         |
+|-----------------------------------|-------------------------------------------------------------------------------------------------|
 | `vault_save`                      | Save content as a new version (omit `base_version` only for the first save; optional `parent`). |
-| `vault_set_meta`                  | Update summary / tags / parent only — no content resend, no new version.               |
-| `vault_get`                       | Fetch content + metadata, including `parent` and `children`; returns `current_version`. |
-| `vault_list`                      | List active files (with `parent`); filter by project, tags, or keyword `query`.        |
-| `vault_append`                    | Append to the end of a file as a new version.                                          |
-| `vault_edit_section`              | Replace a markdown section by heading.                                                 |
-| `vault_edit_key`                  | Set a JSON/YAML value at a dotted key path.                                            |
-| `vault_history`                   | List a file's version history.                                                         |
-| `vault_archive` / `vault_restore` | Soft-delete / restore.                                                                 |
-| `vault_purge`                     | Permanently remove a file and all versions from the vault (requires `confirm: true`).  |
+| `vault_set_meta`                  | Update summary / tags / parent only — no content resend, no new version.                        |
+| `vault_get`                       | Fetch content + metadata, including `parent` and `children`; returns `current_version`.         |
+| `vault_list`                      | List active files (with `parent`); filter by project, tags, or keyword `query`.                 |
+| `vault_append`                    | Append to the end of a file as a new version.                                                   |
+| `vault_edit_section`              | Replace a markdown section by heading.                                                          |
+| `vault_edit_key`                  | Set a JSON/YAML value at a dotted key path.                                                     |
+| `vault_history`                   | List a file's version history.                                                                  |
+| `vault_archive` / `vault_restore` | Soft-delete / restore.                                                                          |
+| `vault_purge`                     | Permanently remove a file and all versions from the vault (requires `confirm: true`).           |
 
 ## Install
 
