@@ -22,6 +22,10 @@ they were derived from. A stale write is rejected as a `Conflict` with a base→
 newer content.
 - **Structure-aware editing.** Replace a markdown section by heading (`vault_edit_section`) or set a value at a
 JSON/YAML key path (`vault_edit_key`) without rewriting the whole file.
+- **Metadata-only updates.** Change a note's summary, tags, or parent with `vault_set_meta`; no need to resend
+`content`, and no new version is created.
+- **Hierarchical notes.** Link a child note under a main note (`parent`) to split a large note into smaller related
+ones; `vault_get` returns a note's parent and its children so an agent can discover related notes at a glance.
 - **Soft delete.** `vault_archive` / `vault_restore`; permanent `vault_purge` requires explicit `confirm: true`. By
 default purge keeps the on-disk snapshots (renamed with a `DELETED_` prefix) so nothing is lost without a manual sweep;
 set `VAULT_MCP_PURGE_DELETE_FILES=true` to delete them.
@@ -30,17 +34,18 @@ set `VAULT_MCP_PURGE_DELETE_FILES=true` to delete them.
 
 ## Tools
 
-| Tool                              | Purpose                                                                                |
-|-----------------------------------|----------------------------------------------------------------------------------------|
-| `vault_save`                      | Save content as a new version (omit `base_version` only for the first save).           |
-| `vault_get`                       | Fetch content + metadata; returns `current_version` to use as the next `base_version`. |
-| `vault_list`                      | List active files; filter by project, tags, or keyword `query`.                        |
-| `vault_append`                    | Append to the end of a file as a new version.                                          |
-| `vault_edit_section`              | Replace a markdown section by heading.                                                 |
-| `vault_edit_key`                  | Set a JSON/YAML value at a dotted key path.                                            |
-| `vault_history`                   | List a file's version history.                                                         |
-| `vault_archive` / `vault_restore` | Soft-delete / restore.                                                                 |
-| `vault_purge`                     | Permanently remove a file and all versions from the vault (requires `confirm: true`).  |
+| Tool                              | Purpose                                                                                         |
+|-----------------------------------|-------------------------------------------------------------------------------------------------|
+| `vault_save`                      | Save content as a new version (omit `base_version` only for the first save; optional `parent`). |
+| `vault_set_meta`                  | Update summary / tags / parent only — no content resend, no new version.                        |
+| `vault_get`                       | Fetch content + metadata, including `parent` and `children`; returns `current_version`.         |
+| `vault_list`                      | List active files (with `parent`); filter by project, tags, or keyword `query`.                 |
+| `vault_append`                    | Append to the end of a file as a new version.                                                   |
+| `vault_edit_section`              | Replace a markdown section by heading.                                                          |
+| `vault_edit_key`                  | Set a JSON/YAML value at a dotted key path.                                                     |
+| `vault_history`                   | List a file's version history.                                                                  |
+| `vault_archive` / `vault_restore` | Soft-delete / restore.                                                                          |
+| `vault_purge`                     | Permanently remove a file and all versions from the vault (requires `confirm: true`).           |
 
 ## Install
 
@@ -189,7 +194,7 @@ or whatever general/global file your agent uses.
 ````markdown
 # Cross-Project Lessons (vault)
 
-A persistent, cross-project knowledge base lives in the `vault` MCP server under the **pinned namespace `project: "lessons"`**. 
+A persistent, cross-project knowledge base lives in the `vault` MCP server under the **pinned namespace `project: "lessons"`**.
 Always pass `project: "lessons"` explicitly on every lesson read and write — never let it default to the working-directory namespace, or lessons get siloed per-project and defeat the purpose.
 
 ## Before planning — ALWAYS read first
@@ -197,8 +202,9 @@ Always pass `project: "lessons"` explicitly on every lesson read and write — n
 Before producing any plan, strategy, design, or architectural decision, query the vault for relevant prior lessons:
 
 1. `vault_list` with `project: "lessons"` and either a `query` (keywords from the task) or concept `tags`. Pull the topic, not the tech — for a Python test task, search `tags: ["testing"]`, not `["pytest"]`.
-2. **Triage on summaries first.** `vault_list` returns names + summaries; scan those and only `vault_get` the handful that look directly applicable. Don't fetch everything that matched.
-3. Factor relevant lessons into the plan.
+2. **Triage on summaries first.** `vault_list` returns names, summaries, and `parent` links; scan those and only `vault_get` the handful that look directly applicable. Don't fetch everything that matched.
+3. **Follow the hierarchy when you land on one.** `vault_get` returns the note's `parent` and active `children`. A child may be the tech-specific application you actually need; a parent may state the general principle a child is just one instance of. Read the family, not just the node.
+4. Factor relevant lessons into the plan.
 
 Do the lookup silently. **Disclose any lesson that materially shaped your answer** — changed the approach, ruled out an option, or contradicted what you would otherwise have done. "Materially" is the test, not "when convenient."
 
@@ -225,21 +231,38 @@ If it fails either, skip the save. A correction like "use 4 spaces" is real but 
 
 Do NOT save: project-specific trivia already recorded in that repo's code, `CLAUDE.md`, or git history, or one-off facts that only matter to the current conversation.
 
-Before saving, `vault_list project: "lessons"` and check for an existing lesson on the same idea — update it (read its `current_version`, `vault_save` with that `base_version`) instead of creating a near-duplicate.
+Before saving, `vault_list project: "lessons"` and check for an existing lesson on the same idea. Pick the right write based on what's actually changing:
+
+- **Metadata only — the summary or tags need to be sharper, or the parent link needs to change.** Use `vault_set_meta`. No `content` resend, no new version. This is the cheap way to keep discovery working as you learn what surfaces well in retrieval. Use it freely.
+- **Body changes — new insight, clarified Why/How, corrected Origin.** Read `current_version`, then `vault_save` with that `base_version`. New version, full history retained.
+- **Related but distinct — a tech-specific application of an existing general lesson.** Save it as a **child** of the general lesson by passing `parent: "<general-lesson-name>"` on `vault_save`. Don't duplicate the principle; let the child carry the specifics and the parent stay general.
 
 ## How to write — generalize, then tag for retrieval
 
-**State the lesson at the most general level that's still true.** Put the principle in the summary and body; relegate the tech-specific origin to a sub-note. A lesson learned via xUnit about test isolation is a *testing* lesson, not a C# lesson.
+**State the lesson at the most general level that's still true.** Put the principle in the summary and body; relegate tech-specific origin and application to a **child** note. A lesson learned via xUnit about test isolation is a *testing* lesson, not a C# lesson.
 
 If a lesson is genuinely tech-specific and generalizing it would require mental gymnastics that make little sense, **keep the content specific but still tag a concept**. An Azure Functions cold-start workaround stays Azure-specific in its body, but tags as `performance` + `azure` — never `azure` alone. The content can be specific; the tagging must always include a concept layer so the lesson is discoverable cross-stack.
+
+### Splitting with parent/child
+
+When a lesson grows past one principle, split rather than stuff:
+
+- The **parent** carries the general, language-agnostic principle (`name: lesson-<concept-slug>`).
+- Each **child** carries one tech-specific application or origin (`name: lesson-<concept>-<stack>`), linked via `parent` at save time.
+
+This works because `vault_get` returns both directions of the link, so reading either end surfaces the rest. Keep parents lean: if the parent's body would just enumerate the children, let the children speak for themselves and keep the parent to the principle.
+
+To retro-link an existing top-level lesson under a new parent, use `vault_set_meta` with `parent: "<name>"` — no rewrite, no new version. To detach, pass `clear_parent: true`. Self-links and cycles are rejected. Purging a parent orphans its children (they become top-level) rather than cascading, so reorganizing is safe.
 
 ### Fields
 
 - **name**: `lesson-<kebab-slug>` (e.g. `lesson-test-isolation-shared-state`)
 - **summary**: one line, language-agnostic statement of the principle.
 - **format**: `markdown`
+- **parent** (optional): name of a more-general lesson this one specializes.
 - **content** template:
 
+```
 ## Lesson
 <the general principle, phrased so it transfers across languages/stacks>
 
@@ -258,7 +281,11 @@ Apply tags in three layers; **always include layers 1 and 2**, add layer 3 only 
 
 Rule of thumb: if the only tag that fits is a tech tag, you haven't identified the concept yet — the concept exists, find it.
 
-### Example of a well-formed lesson
+When retrieval fails to surface a lesson you know exists, the tags or summary are the bug — fix them with `vault_set_meta` immediately. No new version, no friction; treat discovery hygiene as cheap.
+
+### Example of a well-formed lesson family
+
+Parent (general principle):
 
 ```
 name: lesson-test-isolation-shared-state
@@ -274,16 +301,36 @@ as intermittent timeouts or order-dependent assertions.
 that assumption invisibly until concurrency goes up.
 **How to apply:** Default new tests to no shared mutable state; for unavoidable
 shared resources, gate with a per-test fixture or mark the suite serial.
-**Origin:** xUnit suite on project X — intermittent CI failures traced to a static
-cache mutated by multiple tests.
 ```
 
-The pattern to follow: language-agnostic summary, principle stated generally, **Why/How/Origin** segregated, and tags including kind + concept. No tech tag appears here because the principle is fully general — add a tech tag only when the lesson genuinely needs an Azure/xUnit/Python qualifier.
+Child (xUnit-specific application, linked via `parent`):
 
+```
+name: lesson-test-isolation-shared-state-xunit
+parent: lesson-test-isolation-shared-state
+summary: In xUnit, group classes that share state under one [Collection] to force serial execution.
+tags: [gotcha, testing, concurrency, xunit]
+content:
+## Lesson
+xUnit runs test classes in parallel by default but tests within one class serially.
+Group classes that touch the same mutable resource under [Collection("Name")] —
+that collection runs serially even if other collections run in parallel.
+
+**Why:** The default parallelism is per-class; without a Collection, two classes
+touching the same static cache race.
+**How to apply:** Co-locate classes sharing a resource under one [Collection]; for
+truly isolated tests, leave the default and assert no statics are mutated.
+**Origin:** Intermittent CI failures on project X — a static cache mutated by two
+test classes flaked only under the parallel runner.
+```
+
+The pattern: the parent states the principle generally and is discoverable from any stack; the child gives the concrete recipe for one stack and inherits discoverability via the link. Tech tags appear only on the child.
 ````
 
 **Notes:**
 - `project: "lessons"` is the linchpin. The vault resolves the namespace from the working directory when omitted, so without pinning, a lesson saved in this repo wouldn't surface in another. The instruction makes pinning explicit on every call.
 - One entry per lesson (rather than one append-log) so `vault_list`'s tag/keyword filtering does the retrieval work — that's why the tag layering matters.
+- **Parent/child preserves "one entry per concept" without forcing over-generalization.** When a lesson is genuinely tech-specific, the agent gets a place to put the specifics (child) without duplicating the principle (parent) or losing discoverability — `vault_get` returns the family in one call.
+- **`vault_set_meta` is the cheap-discovery lever.** Because metadata edits don't bump versions, the prompt encourages the agent to fix poor tags or vague summaries on sight rather than tolerating them. Discovery hygiene becomes a low-friction loop.
 - The layer-1/layer-2 "always" rule is the concrete enforcement of the anti-tag-lock requirement: a tech tag can never be the sole handle on a lesson.
 - The durable + non-obvious filter is the noise governor; without it, "save on correction" can produce a vault full of trivial preferences.

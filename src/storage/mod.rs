@@ -49,6 +49,20 @@ impl Op {
     }
 }
 
+/// A tri-state change to a file's parent link, used by save (leave/set) and `set_meta`
+/// (leave/clear/set). `Leave` keeps the existing parent untouched; `Clear` detaches the file to
+/// top-level; `Set` links it under the named parent (resolved within the same project).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ParentUpdate {
+    /// Do not change the current parent link.
+    #[default]
+    Leave,
+    /// Detach the file from any parent (make it top-level).
+    Clear,
+    /// Link the file under the parent with this name (same project).
+    Set(String),
+}
+
 /// The lifecycle state of a file. Persisted in `files.state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -101,6 +115,9 @@ pub struct NewFile {
     /// Size of the file in bytes
     pub byte_size: usize,
 
+    /// Optional parent file name (same project) to link this new file under; `None` = top-level.
+    pub parent: Option<String>,
+
     /// Timestamp of when the file was created, in Unix epoch seconds
     pub created_at: i64,
 }
@@ -143,8 +160,46 @@ pub struct VersionedWrite {
     /// The kind of write that produced this version (save/append/edit/restore).
     pub op: Op,
 
+    /// How this write should change the parent link (save passes leave/set; append/edit pass
+    /// `Leave`).
+    pub parent: ParentUpdate,
+
     /// Timestamp of when the file was updated, in Unix epoch seconds
     pub updated_at: i64,
+}
+
+/// A metadata-only update: changes `summary`/`tags`/`parent` in place **without** creating a new
+/// content version or touching any snapshot. See ADR-0009.
+#[derive(Debug, Clone)]
+pub struct MetaUpdate {
+    /// Project the target file lives in.
+    pub project: String,
+
+    /// Name of the target file.
+    pub name: String,
+
+    /// `Some` replaces the file summary; `None` leaves it unchanged.
+    pub summary: Option<String>,
+
+    /// `Some` replaces the tag set; `None` leaves the existing tags untouched.
+    pub tags: Option<Vec<String>>,
+
+    /// Tri-state change to the parent link.
+    pub parent: ParentUpdate,
+
+    /// Optional optimistic-concurrency guard: when `Some`, the update is rejected as a conflict
+    /// unless it equals the file's current version. The version is **not** bumped either way.
+    pub base_version: Option<u32>,
+}
+
+/// A lightweight child row for `vault_get`'s related-notes listing.
+#[derive(Debug, Clone)]
+pub struct ChildRow {
+    /// The child file's name.
+    pub name: String,
+
+    /// The child file's current one-line summary.
+    pub summary: String,
 }
 
 /// The outcome of a successful commit.
@@ -188,6 +243,9 @@ pub struct FileRecord {
     /// Current state of the file
     pub state: State,
 
+    /// The parent file's name, if this file is linked under one; `None` for top-level files.
+    pub parent: Option<String>,
+
     /// The file's current version (for the conflict token), which may differ from `version` when a
     /// historical version was requested.
     pub current_version: u32,
@@ -207,6 +265,9 @@ pub struct FileSummary {
 
     /// File tags, used for filtering and categorization
     pub tags: Vec<String>,
+
+    /// The parent file's name, if this file is linked under one; `None` for top-level files.
+    pub parent: Option<String>,
 
     /// The file's current version (for the conflict token), which may differ from `version` when a
     /// historical version was requested.

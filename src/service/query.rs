@@ -22,6 +22,10 @@ impl VaultService {
         let bytes = self.files.read_snapshot(&record.rel_path)?;
         let content = String::from_utf8(bytes).context("stored snapshot was not valid UTF-8")?;
 
+        let children = self
+            .repo
+            .children(req.project.as_str(), req.name.as_str())?;
+
         Ok(GetResp {
             content,
             summary: record.summary,
@@ -31,6 +35,8 @@ impl VaultService {
             content_hash: record.content_hash.as_hex().to_string(),
             current_version: record.current_version,
             archived: record.state == State::Archived,
+            parent: record.parent,
+            children,
         })
     }
 

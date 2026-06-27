@@ -26,6 +26,7 @@ impl VaultService {
             tags: req.tags,
             base_version: req.base_version,
             op: Op::Save,
+            parent: req.parent,
         })
     }
 }

@@ -23,13 +23,14 @@ use serde::Deserialize;
 
 use super::error_map::map_error;
 use super::tools::{
-    AppendArgs, EditKeyArgs, EditSectionArgs, GetArgs, GetOut, HistoryArgs, HistoryItemOut,
-    HistoryOut, ListArgs, ListItemOut, ListOut, NameArgs, PurgeArgs, SaveArgs, SaveOut, StatusOut,
+    AppendArgs, ChildOut, EditKeyArgs, EditSectionArgs, GetArgs, GetOut, HistoryArgs,
+    HistoryItemOut, HistoryOut, ListArgs, ListItemOut, ListOut, NameArgs, PurgeArgs, SaveArgs,
+    SaveOut, SetMetaArgs, SetMetaOut, StatusOut,
 };
 use crate::domain::{FileName, Format, ProjectName};
 use crate::service::{
-    AppendReq, EditKeyReq, EditSectionReq, GetReq, HistoryReq, ListReq, NameRef, PurgeReq, SaveReq,
-    VaultService,
+    AppendReq, EditKeyReq, EditSectionReq, GetReq, HistoryReq, ListReq, NameRef, ParentUpdate,
+    PurgeReq, SaveReq, SetMetaReq, VaultService,
 };
 
 /// The `rmcp` server handler. Holds the domain service and the process working directory used for
@@ -76,11 +77,26 @@ fn parse_format(raw: Option<&str>) -> anyhow::Result<Format> {
     }
 }
 
+/// Map the `parent`/`clear_parent` arguments into a [`ParentUpdate`], validating any supplied parent
+/// name against the same charset rules as every other name. `clear` takes precedence over `parent`.
+fn parent_update(parent: Option<String>, clear: bool) -> anyhow::Result<ParentUpdate> {
+    if clear {
+        return Ok(ParentUpdate::Clear);
+    }
+    match parent {
+        Some(p) => Ok(ParentUpdate::Set(
+            FileName::try_from(p.as_str())?.as_str().to_string(),
+        )),
+        None => Ok(ParentUpdate::Leave),
+    }
+}
+
 #[tool_router]
 impl VaultServer {
     /// Save content under a flat name, creating a new immutable version. Omit `base_version` only for
     /// the first-ever save of a name; otherwise pass the version you last read so stale writes are
-    /// rejected as conflicts.
+    /// rejected as conflicts. To change only the summary, tags, or parent of an existing note, use
+    /// `vault_set_meta` instead — you do not need to resend `content`.
     #[tool(name = "vault_save")]
     async fn vault_save(
         &self,
@@ -105,11 +121,53 @@ impl VaultServer {
                 base_version: args.base_version,
                 tags: args.tags,
                 format,
+                parent: parent_update(args.parent, false)?,
             })?;
 
             Ok(SaveOut {
                 version: resp.version,
                 content_hash: resp.content_hash,
+            })
+        })
+        .await?;
+
+        Ok(Json(out))
+    }
+
+    /// Update only a note's metadata — `summary`, `tags`, and/or `parent` — without resending or
+    /// changing its content. This does **not** create a new version. Provide at least one of
+    /// `summary`, `tags`, or a parent change. Set `clear_parent: true` to detach a note from its
+    /// parent (top-level); otherwise `parent` links it under the named note in the same project.
+    #[tool(name = "vault_set_meta")]
+    async fn vault_set_meta(
+        &self,
+        Parameters(args): Parameters<SetMetaArgs>,
+    ) -> Result<Json<SetMetaOut>, ErrorData> {
+        let service = self.service.clone();
+
+        let cwd = self.cwd.clone();
+
+        let out = blocking(move || {
+            let project = service.resolve_project(args.project.as_deref(), &cwd)?;
+
+            let name = FileName::try_from(args.name.as_str())?;
+
+            // `clear_parent` takes precedence; otherwise a provided `parent` is validated and links,
+            // and an omitted one leaves the existing link untouched.
+            let parent = parent_update(args.parent, args.clear_parent)?;
+
+            let current_version = service.set_meta(SetMetaReq {
+                project,
+                name,
+                summary: args.summary,
+                tags: args.tags,
+                parent,
+                base_version: args.base_version,
+            })?;
+
+            Ok(SetMetaOut {
+                ok: true,
+                current_version,
             })
         })
         .await?;
@@ -148,6 +206,8 @@ impl VaultServer {
                 content_hash: resp.content_hash,
                 current_version: resp.current_version,
                 archived: resp.archived,
+                parent: resp.parent,
+                children: resp.children.into_iter().map(ChildOut::from).collect(),
             })
         })
         .await?;
@@ -514,7 +574,11 @@ impl ServerHandler for VaultServer {
             .with_instructions(
                 "A personal, cross-conversation file vault. Save content by name with a one-line \
                  summary; retrieve, list, version, and edit it from any chat. Writes use optimistic \
-                 concurrency: pass the `base_version` you read, and re-read on a conflict.",
+                 concurrency: pass the `base_version` you read, and re-read on a conflict. To change \
+                 only a note's summary, tags, or parent, use `vault_set_meta` — you never need to \
+                 resend content. Notes can be organized hierarchically: link a child note under a \
+                 main note via `parent`, and `vault_get` returns a note's parent and children so you \
+                 can split a large note into smaller related ones.",
             )
     }
 
