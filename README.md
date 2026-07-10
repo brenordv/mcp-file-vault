@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> I'm retiring this project in favor of this C# port I made: [file vault](https://github.com/brenordv/mcp-toolset/tree/master/src/RaccoonNinja.McpToolset.Server.FileVault) 
+
 # Vault MCP
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server that acts as a personal, cross-conversation **file vault**.
